@@ -1355,7 +1355,8 @@ table.t th { font-size: 12px; }
       const res = interpretarExtrato(texto, { hoje: opts.hoje || this.hoje(), ano: opts.ano || null, dataPadrao: opts.dataPadrao || null, herdarData: opts.herdarData, datas: opts.datas || null });
       const existentes = new Map(); const porRefExist = new Map(); const usadosPrevia = new Set();
       for (const c of this.creditos.todos()) { existentes.set(c.fp, c); const nr = normRef(c.referencia); if (nr) { if (!porRefExist.has(nr)) porRefExist.set(nr, []); porRefExist.get(nr).push(c); } }
-      const ocorr = new Map(); const porChave = new Map();
+      const ocorr = new Map(); const porChave = new Map(); const fpsPrevia = new Set();
+      const forcar = new Set((opts.forcar || []).map(String));
       for (const r of res.registros) { r.chave = chaveCredito(r); porChave.set(r.chave, (porChave.get(r.chave) || 0) + 1); }
       const vinc = this._vinculadas();
       const outros = this.creditos.todos().filter((c) => c.status !== 'cancelado');
@@ -1368,11 +1369,25 @@ table.t th { font-size: 12px; }
           const cands = (porRefExist.get(normRef(r.referencia)) || []).filter((c) => c.valor === r.valor && c.status !== 'cancelado' && c.data && r.data && diasEntre(c.data, r.data) <= this.config.regras.toleranciaDias && !usadosPrevia.has(c.id));
           if (cands.length === 1) ex = cands[0];
         }
+        if (ex && forcar.has(String(r.linha))) {
+          // decisão do usuário: o lançamento NÃO é o crédito já registrado; recebe uma ocorrência própria
+          let k2 = k; while (existentes.has(r.chave + '#' + k2) || fpsPrevia.has(r.chave + '#' + k2)) k2++;
+          r.fp = r.chave + '#' + k2; r._forcado = ex.id; ex = null;
+        }
+        while (!ex && fpsPrevia.has(r.fp)) { const k3 = parseInt(r.fp.split('#').pop(), 10) + 1; r.fp = r.chave + '#' + k3; }
+        fpsPrevia.add(r.fp);
         if (ex && ex.origem === 'planilha') { usadosPrevia.add(ex.id); itens.push({ reg: r, acao: 'existente', existente: ex.id, status: ex.status, motivo: 'Já consta na planilha (linha ' + ex.linha + ', ' + nomeCor(ex.evidencia && ex.evidencia.cor) + '): ' + STATUS[ex.status].rotulo }); continue; }
         if (ex) { usadosPrevia.add(ex.id); itens.push({ reg: r, acao: 'existente', existente: ex.id, status: ex.status, motivo: 'Já importado em ' + fmtData(ex.criadoEm && ex.criadoEm.slice(0, 10)) + ' (importação repetida — não será duplicado)' }); continue; }
         if (porChave.get(r.chave) > 1) r._dupLote = normRef(r.referencia) ? 'A mesma referência (' + r.referencia + '), valor e data aparecem ' + porChave.get(r.chave) + ' vezes neste extrato' : 'Há ' + porChave.get(r.chave) + ' movimentações idênticas (mesmo valor, data e descrição, sem código) neste extrato: podem ser legítimas ou colagem repetida';
         const prov = Object.assign({ id: 'tmp' + itens.length }, r);
         const cl = simplificar(classificar(prov, { hist: this.hist, regras: this.config.regras, vinculadas: vinc, outros: outros.concat(itens.filter((x) => x.acao === 'novo').map((x) => x.prov)) }));
+        if (r._forcado) {
+          const o = this.creditos.get(r._forcado);
+          const nota = 'Informado como crédito DIFERENTE do já registrado' + (o ? ' (' + (o.remetente || '') + ', código ' + (o.referencia || '—') + ', ' + fmtData(o.data) + ', ' + formatBRL(o.valor) + ', ' + STATUS[o.status].curto + (o.lancamento && o.lancamento.protocolo ? ', protocolo ' + o.lancamento.protocolo : '') + ')' : '') + ' por decisão de quem está conferindo';
+          if (cl.status !== 'pendente' && cl.status !== 'lancado') { cl.status = 'pendente'; cl.evidencia = null; }
+          if (cl.evidencia && cl.evidencia.chave && o && o.evidencia && o.evidencia.chave === cl.evidencia.chave) { cl.status = 'pendente'; cl.evidencia = null; }
+          cl.alerta = nota; cl.motivo = 'Pendente de confirmação';
+        }
         prov.status = cl.status;
         if (cl.evidencia && cl.evidencia.chave) vinc.set(cl.evidencia.chave, prov.id);
         itens.push({ reg: r, prov, acao: 'novo', status: cl.status, motivo: cl.motivo, alerta: cl.alerta || null, evidencia: cl.evidencia || null, candidatas: cl.candidatas || null, dupDe: cl.dupDe || null });
@@ -1404,7 +1419,7 @@ table.t th { font-size: 12px; }
             referencia: r.referencia, valor: r.valor, saldo: r.saldo, natureza: r.natureza,
             avisos: r.avisos, problemas: r.problemas,
             status: it.status, motivo: it.motivo, alerta: it.alerta || null, evidencia: it.evidencia, candidatas: it.candidatas, dupDe: it.dupDe ? (this.creditos.get(it.dupDe) ? it.dupDe : null) : null,
-            lancamento: null, decisaoManual: false, exportacoes: [],
+            lancamento: null, decisaoManual: false, exportacoes: [], forcadoDe: r._forcado || null,
             criadoEm: ts, atualizadoEm: ts, rev: 0, uid: this.usuario.id || null,
           };
           if (it.dupDe && it.dupDe.startsWith('tmp')) { const alvo = novos.find((x) => x.prov && x.prov.id === it.dupDe); c._dupTmp = alvo; }
@@ -1429,7 +1444,7 @@ table.t th { font-size: 12px; }
             c.evidencia = c.evidencia && c.evidencia.fonte === 'planilha' ? c.evidencia : { fonte: 'app', descricao: 'Conferido na importação em ' + fmtData(this.hoje()) + ' por ' + (this.usuario.rotulo || 'usuário') };
           }
           this._salvarCredito(c); ids.push(c.id);
-          this._evento({ tipo: 'importacao', creditoId: c.id, loteId, para: c.status, motivo: c.motivo, detalhe: { bruto: c.bruto, identificado: c.original, evidencia: c.evidencia ? c.evidencia.descricao : null, lancamento: cf ? { solicitante: c.lancamento.solicitante, protocolo: c.lancamento.protocolo, conferente: c.lancamento.conferente } : undefined } });
+          this._evento({ tipo: 'importacao', creditoId: c.id, loteId, para: c.status, motivo: c.motivo, detalhe: { bruto: c.bruto, identificado: c.original, evidencia: c.evidencia ? c.evidencia.descricao : null, diferenteDe: c.forcadoDe || undefined, observacao: c.forcadoDe ? c.alerta : undefined, lancamento: cf ? { solicitante: c.lancamento.solicitante, protocolo: c.lancamento.protocolo, conferente: c.lancamento.conferente } : undefined } });
         }
         const lote = {
           id: loteId, criadoEm: ts, uid: this.usuario.id || null, por: this.usuario.rotulo || '', origem: meta.origem || 'colagem', arquivo: meta.arquivo || null,
@@ -2319,13 +2334,13 @@ table.t th { font-size: 12px; }
         const remHtml = '<div class="rem">' + esc(g.remetente || '—') + '</div><div class="small muted">' + esc(g.tipo || '') + '</div>';
         if (it.acao === 'existente') {
           const ex = repo.creditos.get(it.existente);
-          h += '<tr style="background:var(--surface-2)"><td><input type="checkbox" disabled aria-label="Já consta"></td><td class="num">' + esc(dt(g.data)) + '</td><td>' + remHtml + '</td><td class="num">' + esc(g.referencia || '') + '</td><td class="r num">' + brl(g.valor) + '</td><td colspan="4">' + (ex ? alertaSituacao(ex) : '<span class="pill st-existente">Já consta</span>') + '</td></tr>';
+          h += '<tr style="background:var(--surface-2)"><td><input type="checkbox" disabled aria-label="Já consta"></td><td class="num">' + esc(dt(g.data)) + '</td><td>' + remHtml + '</td><td class="num">' + esc(g.referencia || '') + '</td><td class="r num">' + brl(g.valor) + '</td><td colspan="4">' + (ex ? alertaSituacao(ex) + '<div class="row small" style="margin-top:6px;justify-content:space-between;gap:8px"><span class="muted">Registro encontrado: <b>' + esc(ex.remetente || '—') + '</b> · código <b class="num">' + esc(ex.referencia || '—') + '</b> · ' + esc(dt(ex.data)) + ' · ' + brl(ex.valor) + (ex.origem === 'planilha' ? ' · planilha linha ' + esc(ex.linha) : '') + '</span><button class="btn" data-act="imp-forcar" data-linha="' + k + '" title="Use quando o depósito do extrato for outro, com o mesmo código e valor">Não é o mesmo crédito — conferir como novo</button></div>' : '<span class="pill st-existente">Já consta</span>') + '</td></tr>';
           continue;
         }
         const cp = ui.impCampos[k];
         h += '<tr data-implinha="' + k + '"' + (cp.incluir ? '' : ' style="opacity:.55"') + '><td><input type="checkbox" data-impc="incluir" data-linha="' + k + '" id="impc-incluir-' + k + '"' + (cp.incluir ? ' checked' : '') + ' aria-label="Conferir"></td>' +
           '<td><input type="date" id="imp-dt-' + k + '" data-impdata="' + k + '" value="' + esc(g.data || '') + '" style="min-width:140px" aria-label="Data do depósito"></td>' +
-          '<td>' + remHtml + (it.alerta ? '<div class="tag err" style="white-space:normal;margin-top:3px">' + esc(it.alerta) + '</div>' : '') + '</td>' +
+          '<td>' + remHtml + (it.alerta ? '<div class="tag err" style="white-space:normal;margin-top:3px">' + esc(it.alerta) + '</div>' : '') + (it.reg._forcado ? '<div><button class="btn" style="margin-top:4px" data-act="imp-desforcar" data-linha="' + k + '">Desfazer: é o mesmo crédito</button></div>' : '') + '</td>' +
           '<td class="num">' + (g.referencia ? esc(g.referencia) : '<span class="tag err">sem código</span>') + '</td><td class="r num">' + brl(g.valor) + '</td>' +
           '<td>' + inp(k, 'identificacao', 'Identificação', ' style="min-width:190px"') + '</td>' +
           '<td>' + inp(k, 'solicitante', 'Colaborador', ' list="dl-solic" style="min-width:120px"') + (cp.sugerido && cp.solicitante ? '<div class="small muted">sugerido pelo histórico</div>' : '') + '</td>' +
@@ -2858,16 +2873,30 @@ table.t th { font-size: 12px; }
     'ver-lote': (b) => { ui.filtros.creditos = { lote: b.dataset.id }; location.hash = 'creditos'; },
     'ver-invalidas': (b) => { const l = repo.lotes.get(b.dataset.id); modal({ titulo: 'Linhas inválidas do lote', corpo: '<div class="tw"><table class="t"><tbody>' + l.invalidas.map((x) => '<tr><td class="num">' + x.linha + '</td><td class="mono">' + esc(x.bruto) + '</td><td class="small">' + esc(x.motivo) + '</td></tr>').join('') + '</tbody></table></div>', botoes: [{ rot: 'Fechar', v: 'cancel' }], lg: true }); },
     // importação
-    'imp-limpar': () => { ui.impDatas = {}; ui.impCampos = {}; ui.impDatasTxt = null; ui.impTxt = ''; ui.previa = null; ui.previaMeta = null; render(); },
+    'imp-forcar': async (b) => {
+      const k = Number(b.dataset.linha);
+      const it = ui.previa && ui.previa.itens.find((x) => x.reg.linha === k); const ex = it && repo.creditos.get(it.existente);
+      if (ex) { const r = await modal({ titulo: 'Conferir como crédito novo?', ok: 'Sim, são depósitos diferentes', corpo: '<p>O sistema encontrou um crédito já registrado com o <b>mesmo código (' + esc(ex.referencia || '—') + ')</b>, <b>mesmo valor (' + brl(ex.valor) + ')</b> e data próxima (' + esc(dt(ex.data)) + ')' + (ex.lancamento && ex.lancamento.protocolo ? ', usado no protocolo <b>' + esc(ex.lancamento.protocolo) + '</b>' : '') + '.</p><p>Só continue se você conferiu no extrato e no protocolo que são <b>dois depósitos diferentes</b>. A decisão fica registrada no histórico.</p>' }); if (!r) return; }
+      ui.impForcar = Array.from(new Set((ui.impForcar || []).concat([k])));
+      ui.previa = repo.previaImportacao(ui.impDatasTxt || ui.impTxt, Object.assign({ datas: ui.impDatas, forcar: ui.impForcar }, ui.previaOpts || { herdarData: false }));
+      render();
+    },
+    'imp-desforcar': (b) => {
+      const k = Number(b.dataset.linha);
+      ui.impForcar = (ui.impForcar || []).filter((x) => x !== k); if (ui.impCampos) delete ui.impCampos[k];
+      ui.previa = repo.previaImportacao(ui.impDatasTxt || ui.impTxt, Object.assign({ datas: ui.impDatas, forcar: ui.impForcar }, ui.previaOpts || { herdarData: false }));
+      render();
+    },
+    'imp-limpar': () => { ui.impForcar = []; ui.impDatas = {}; ui.impCampos = {}; ui.impDatasTxt = null; ui.impTxt = ''; ui.previa = null; ui.previaMeta = null; render(); },
     'imp-analisar': () => {
       ui.impTxt = document.getElementById('imp-txt').value;
       const ano = parseInt(document.getElementById('imp-ano').value, 10); ui.impAno = ano;
       ui.impAnoConf = document.getElementById('imp-anoconf').checked;
       if (!ui.impTxt.trim()) { toast('Cole as linhas do extrato ou escolha um arquivo.', true); return; }
       const texto = ui.previaMeta && ui.previaMeta.textoArquivo && ui.previaMeta.textoArquivo === ui.impTxt ? ui.impTxt : ui.impTxt;
-      if (ui.impDatasTxt !== texto) { ui.impDatas = {}; ui.impDatasTxt = texto; }
+      if (ui.impDatasTxt !== texto) { ui.impDatas = {}; ui.impForcar = []; ui.impDatasTxt = texto; }
       ui.previaOpts = { ano: ui.impAnoConf && ano ? ano : null, herdarData: false };
-      ui.previa = repo.previaImportacao(texto, Object.assign({ datas: ui.impDatas }, ui.previaOpts));
+      ui.previa = repo.previaImportacao(texto, Object.assign({ datas: ui.impDatas, forcar: ui.impForcar || [] }, ui.previaOpts));
       render();
     },
     'imp-confirmar': async () => {
@@ -2986,7 +3015,7 @@ table.t th { font-size: 12px; }
     if (t.dataset.impc === 'incluir') { ui.impCampos[t.dataset.linha].incluir = t.checked; const tr = t.closest('tr'); if (tr) tr.style.opacity = t.checked ? '' : '.55'; atualizarRodapeImport(); return; }
     if (t.dataset.impdata) {
       ui.impDatas = ui.impDatas || {}; if (t.value) ui.impDatas[t.dataset.impdata] = t.value; else delete ui.impDatas[t.dataset.impdata];
-      ui.previa = repo.previaImportacao(ui.impDatasTxt || ui.impTxt, Object.assign({ datas: ui.impDatas }, ui.previaOpts || { herdarData: false }));
+      ui.previa = repo.previaImportacao(ui.impDatasTxt || ui.impTxt, Object.assign({ datas: ui.impDatas, forcar: ui.impForcar || [] }, ui.previaOpts || { herdarData: false }));
       render(); const prox = Array.from(document.querySelectorAll('[data-impdata]')).find((x) => !x.value); if (prox) prox.focus();
       return;
     }
